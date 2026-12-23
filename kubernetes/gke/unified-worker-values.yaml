@@ -1,0 +1,18 @@
+serviceAccounts:
+  worker: {name: coyote-kubernetes-worker, gsaEmail: example-worker@example-project.iam.gserviceaccount.com}
+worker:
+  enabled: true
+  name: coyote-kubernetes-worker
+  configMapName: example-worker-config
+  databaseSecretProviderClass: example-worker-database-secrets
+  replicas: 1
+  replicasManagedExternally: true
+  maxInFlightJobs: 4
+  secrets: {project: example-project, databaseUrl: example-database-url}
+cloudBuild:
+  enabled: true
+  project: example-project
+  location: us-central1
+  runtimeServiceAccount: coyote-cloud-build@example-project.iam.gserviceaccount.com
+  artifactRegistryRepository: us-central1-docker.pkg.dev/example-project/coyote-ci
+  source: {bucket: example-sources, prefix: coyote-sources}

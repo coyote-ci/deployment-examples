@@ -1,0 +1,40 @@
+namespace: coyote-ci
+gke:
+  enabled: true
+  secretManagerCSI: {enabled: true}
+  workloadIdentity: {enabled: true}
+executionNamespace: example-execution
+rbac:
+  tokenReviewNameOverride: example-server-tokenreview
+serviceAccounts:
+  server: {name: coyote-server, gsaEmail: coyote-gke-server@example-project.iam.gserviceaccount.com}
+  migrate: {name: coyote-migrate, gsaEmail: coyote-gke-migrate@example-project.iam.gserviceaccount.com}
+cloudSql: {enabled: true, connectionName: "example-project:us-central1:coyote-postgres"}
+secrets:
+  project: example-project
+  databaseUrl: example-database-url
+  workspaceHelperCapability: coyote-workspace-helper-capability-secret
+  session: example-session-secret
+storage:
+  provider: gcs
+  project: example-project
+  artifacts: {bucket: example-artifacts, prefix: builds}
+  cache: {bucket: example-cache, prefix: coyote-ci/cache}
+  workspaceRevisions: {bucket: example-workspace-revisions, prefix: workspace-revisions}
+auth:
+  publicURL: https://coyote.example.invalid
+  localRecoverySecret: {name: coyote-local-recovery, key: recovery.yaml}
+applicationConfiguration:
+  mode: deployment
+  epoch: "1"
+server:
+  replicas: 1
+  replicasManagedExternally: true
+frontend:
+  replicas: 1
+  replicasManagedExternally: true
+gateway:
+  enabled: true
+  hostname: coyote.example.invalid
+  addressName: example-gateway-address
+  certificateMap: example-certificate-map
