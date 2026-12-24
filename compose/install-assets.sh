@@ -43,7 +43,7 @@ jq -e --arg version "$version" '
   (.helm.digest|test("^sha256:[0-9a-f]{64}\\z")) and (.cli_artifacts|type=="object" and length>0) and
   all(.cli_artifacts[]; (.filename|nonempty) and (.url|test("^https?://[^?#]+\\z")) and (.size|type=="number" and .>0 and .==floor) and (.sha256|test("^[0-9a-f]{64}\\z")) and (.build_id|nonempty)) and
   (.compatibility.schema_target|test("^[1-9][0-9]*\\z")) and
-  (.compatibility.maintenance|IN("active","maintenance","end-of-life"))' "$dest/manifest.json" >/dev/null || die 'invalid or mismatched V3 product manifest'
+  (.compatibility|((has("maintenance")|not) or (.maintenance|IN("active","maintenance","end-of-life"))))' "$dest/manifest.json" >/dev/null || die 'invalid or mismatched V3 product manifest'
 for component in server frontend worker migrate mcp; do
   image=$(jq -er --arg key "$component" '.components[$key].image' "$dest/manifest.json")
   docker buildx imagetools inspect --raw "$image" > "$dest/index.json" || die "cannot resolve $component index"

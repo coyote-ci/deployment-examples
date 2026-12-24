@@ -39,7 +39,7 @@ jq -n --arg digest "$(printf '%064d' 1)" --arg commit "$PRODUCT_COMMIT" '
   {release:"1.2.3",schema_version:3,assembly:{build_id:"1",source:$source},
    components:(["frontend","worker","server","mcp","migrate"]|map({key:.,value:{version:"1.2.3",image:("registry.example/"+.+"@sha256:"+$digest),build:{id:"1",source:$source}}})|from_entries),
    helm:{name:"coyote-ci",version:"1.2.3",repository:"oci://registry.example/charts/coyote-ci",digest:("sha256:"+$digest)},
-   compatibility:{maintenance:"active",schema_target:"123"},
+  compatibility:{schema_target:"123"},
    cli_artifacts:{"linux-arm64":{filename:"coyote_linux_arm64.tar.gz",url:"https://example.org/coyote_linux_arm64.tar.gz",size:1,sha256:$digest,build_id:"1"}}}' > good.json
 install_release() { sh "$examples/install-assets.sh" 1.2.3 "$EXAMPLES_COMMIT"; }
 for invalid_pin in '' main "${EXAMPLES_COMMIT:1}" "$EXAMPLES_COMMIT/../main" "$EXAMPLES_COMMIT"$'\nmain'; do
@@ -47,7 +47,7 @@ for invalid_pin in '' main "${EXAMPLES_COMMIT:1}" "$EXAMPLES_COMMIT/../main" "$E
 done
 if sh "$examples/install-assets.sh" 1.2.3 2>/dev/null; then exit 1; fi
 [[ ! -e "$REQUESTS" && ! -e releases ]]
-for invalid in 'del(.components.worker)' '.release="2.0.0"' '.components.server.image="example.org/server:latest"' '.assembly.source.commit="main"' '.compatibility.schema_target="0"'; do
+for invalid in 'del(.components.worker)' '.release="2.0.0"' '.components.server.image="example.org/server:latest"' '.assembly.source.commit="main"' 'del(.compatibility.schema_target)' '.compatibility.schema_target="0"' '.compatibility.schema_target="01"' '.compatibility.maintenance=null'; do
   jq "$invalid" good.json > "$FIXTURE"
   if install_release 2>/dev/null || [[ -e releases/1.2.3 ]]; then exit 1; fi
 done
