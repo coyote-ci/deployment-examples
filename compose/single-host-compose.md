@@ -4,13 +4,14 @@ Use a dedicated trusted Docker host (Linux amd64 or arm64), Compose 2.24.4+ with
 
 ## First installation
 
-Choose [local evaluation or an authenticated deployment](https://github.com/coyote-ci/coyote-ci/blob/main/docs/deployment.md) before installing. Select a published V3 release with the packaged Compose distribution. Release 0.0.91 was verified offline; use release-specific documentation for older versions and upgrades.
+Choose isolated local evaluation, managed native authentication, or trusted-header authentication before installing. This walkthrough pins published release `0.0.95` (schema target `84`); use release-specific documentation for other versions and upgrades. See [Coyote CI distributions](https://github.com/coyote-ci/coyote-ci/blob/main/docs/deployment.md) for the release contract.
 
 Start in a private parent path without spaces. The evaluation example uses the `coyote-install` directory, Compose project `coyote` and loopback port 3000; choose unused values if any are already in use. For an authenticated install, follow the directory and project selection under **Authenticated deployment** before running this block. The proof also needs Bash, Git 2.28+ and `cmp`, and pulls `alpine:3.20`. On Docker Desktop use a file-shared host path. Set `VERSION` from the [published manifest](https://github.com/coyote-ci/coyote-ci/blob/main/docs/deployment.md#select-a-release) and `EXAMPLES_COMMIT` to the full, reviewed commit of this deployment-examples repository containing the installer and guide. Do not use a branch or a guessed tag. Fetch and inspect the installer as a file; do not pipe it into a shell.
 
 ```sh
 set -eu
-: "${VERSION:?set the product release version}" "${EXAMPLES_COMMIT:?set the reviewed deployment-examples commit}"
+VERSION=0.0.95
+: "${EXAMPLES_COMMIT:?set the reviewed deployment-examples commit}"
 printf '%s\n' "$EXAMPLES_COMMIT" | jq -Rse 'test("^[0-9a-f]{40}([0-9a-f]{24})?\\n\\z")' >/dev/null
 umask 077
 INSTALL_DIR=${INSTALL_DIR:-coyote-install}
@@ -24,7 +25,7 @@ After reviewing the downloaded installer:
 ```sh
 sh install-assets.sh "$VERSION" "$EXAMPLES_COMMIT"
 R="$PWD/releases/$VERSION"
-jq -r '.assembly.source.commit, .compatibility.schema_target' "$R/manifest.json"
+jq -e '.release == "0.0.95" and .compatibility.schema_target == "84" and .assembly.source.commit == "dc2646224c3ff5bfb19e01db5126e7c2c1ddaa59"' "$R/manifest.json" >/dev/null
 sh "$R/install-assets.sh" init
 ```
 
@@ -99,26 +100,27 @@ printf 'coyote-compose-ok\n' | cmp - proof-after-restart.txt
 - Select an [exact release](https://github.com/coyote-ci/coyote-ci/blob/main/docs/deployment.md#select-a-release). From the private **parent** directory in a fresh shell, set `INSTALL_DIR=coyote-auth-install` and `COYOTE_COMPOSE_PROJECT=coyote-auth` before running the asset download and `init` block under **First installation**. Use other unused names if needed. Do not run that block inside the evaluation directory, copy its `site/`, or point the authenticated project at evaluation data. The new directory gives `init` a fresh `site/site.env`, secrets and workspace; the distinct project name gives Compose separate database (when bundled), artifact, workspace revision and cache volumes. For external PostgreSQL or GCS, explicitly use a separate database or bucket/prefix, respectively; changing the project name does not isolate external state. If OIDC and evaluation run on the same host, set `WEB_PORT` in the new `site/site.env` to an unused loopback port (for example `3001`) and point the HTTPS proxy to it, never to the evaluation port.
 - Keep the selected release's Compose files, `release.env`, image digests and schema target together. Verify backups, restoration and the intended isolation before starting a shared deployment.
 - Choose bundled PostgreSQL 17 (`postgres.yml`) or a dedicated external database. For external PostgreSQL omit that overlay and replace the initialized `site/secrets/database_url` with the full URL. Use a reachable hostname, URL-escaped credentials, `sslmode=verify-full` and a trusted CA. Mount a private CA read-only at the same `sslrootcert` path for migrator, server, worker and optional MCP. Give Goose DDL rights and runtime consumers the required data/sequence access, not cluster superuser. See [database configuration](https://github.com/coyote-ci/coyote-ci/blob/main/deploy/docs/gcp-cloud-sql-postgres.md).
-- Choose a canonical HTTPS origin, DNS, a certificate and a trusted reverse proxy. Restrict ingress to operators until ordinary authentication is accepted. Keep the private site config and secrets out of Git, and restrict access to secret backups. Do not print resolved Compose config or enable shell tracing.
+- Choose a canonical HTTPS origin, DNS, a certificate trusted by the browser and a reverse proxy. For native auth, also arrange an OAuth/OIDC client and an external account for the first administrator. Restrict ingress to operators until normal sign-in works. Coyote does not provision external databases, storage, ingress or identity providers. For acceptance use a fresh, disposable host or VM and the packaged PostgreSQL and filesystem storage; the released Compose file creates project-local volumes. Keep site files and secret backups protected and out of Git. Do not print resolved Compose config or enable shell tracing.
 
 ### Configure identity and ingress
 
 Set `COYOTE_PUBLIC_URL` to the exact browser origin, without a path or trailing slash, in `site/site.env`. Use the downloaded `site.env.example` and the [authentication guide](https://github.com/coyote-ci/coyote-ci/blob/main/docs/guides/authentication.md) for callback, cookie and forwarded-header requirements.
 
-- **Native:** Set `COYOTE_APPLICATION_CONFIG_MODE=deployment` and `COYOTE_APPLICATION_CONFIG_EPOCH=1` for a fresh install. Follow the [native authentication runbook](https://github.com/coyote-ci/coyote-ci/blob/main/deploy/docs/native-authentication.md) to hash and mount the recovery descriptor, then initialize the recovery administrator after migration and before starting the listener. Preserve the generated `site/secrets/session`. Have the HTTPS proxy route to the loopback frontend, preserving the exact Host, Origin and auth paths, and suppressing authentication logging and caching. Add `keyring.yml` once the usable keyring exists. Verify and publish the complete initial catalog, then explicitly stop and restart the server in `application` mode at the publication epoch.
+- **Managed native:** In `site/site.env` set `COYOTE_APPLICATION_CONFIG_MODE=application` and `COYOTE_APPLICATION_CONFIG_EPOCH=1`. Keep this mode and epoch through startup and wizard completion. Preserve the generated browser signing secret (`site/secrets/session`); prepare an independent recovery password and descriptor plus a separate [application keyring](https://github.com/coyote-ci/coyote-ci/blob/main/deploy/docs/application-configuration.md#mounted-keyring) before startup. Register `https://<canonical-host>/auth/callback/<registration-id>` with the provider using the same registration ID you will enter in the wizard. Keep the provider client secret in protected storage until browser entry. Point the HTTPS proxy at the loopback frontend, preserve the public Host and Origin and forward the HTTPS scheme and `/api/setup/` and `/auth/` paths. Disable caching on setup and auth routes; do not capture setup bodies, cookies or callback query strings in any logs, traces or recordings.
 - **Trusted authenticating proxy:** Add `header.yml`. Set `TRUSTED_PROXY_NETWORK` to the name of a dedicated, precreated external Docker network. Attach only the authenticating proxy and frontend to it; this overlay removes frontend host ports. Route to `frontend:3000`. Protect browser and application routes at the proxy, replace both Coyote identity headers from the authenticated identity, and exclude all direct backend routes from client access. Configure proxy login/logout and a policy for exposed machine or webhook routes. Use the exact asserted email in `BOOTSTRAP_ADMIN_EMAILS` if required. Do not synthesize human identity for unauthenticated requests. No native descriptor, keyring, or browser signing secret is required for header sign-in.
 
 ### Start privately and verify
 
-From the new authenticated install directory, use the variables below before running `dc`. Keep `DB_OVERLAY` empty for external PostgreSQL. Set `AUTH_OVERLAY` to `$R/header.yml` for trusted-header mode or `$R/keyring.yml` when mounting an application keyring. Leave it empty for initial native recovery without a keyring. Do not include `evaluation.yml` in any authenticated project. Add any reviewed local CA or storage overlay after the release files. Keep the same project name and site directory for later operations; changing the project name can select a different set of volumes.
+From the new authenticated install directory, use the variables below before running `dc`. Set `DB_OVERLAY=` for external PostgreSQL. For trusted-header auth set `AUTH_OVERLAY="$R/header.yml"` instead of the keyring overlay. Do not include `evaluation.yml`. If needed, add reviewed local CA or storage overlays to the Compose invocation after the release files. Keep the same project name and site directory for later operations; changing the project name can select a different set of volumes.
 
 ```sh
 COYOTE_COMPOSE_PROJECT=${COYOTE_COMPOSE_PROJECT:-coyote-auth}
 SITE="$(pwd -P)/site"
 DB_OVERLAY="$R/postgres.yml"
-AUTH_OVERLAY=
+AUTH_OVERLAY="$R/keyring.yml"
 dc() (
   unset SITE_DIR WORKSPACE_ROOT WEB_PORT COYOTE_SERVER_IMAGE COYOTE_WORKER_IMAGE COYOTE_FRONTEND_IMAGE COYOTE_MIGRATE_IMAGE COYOTE_MCP_IMAGE MIGRATION_SCHEMA_TARGET
+  unset COYOTE_PUBLIC_URL COYOTE_APPLICATION_CONFIG_MODE COYOTE_APPLICATION_CONFIG_EPOCH
   if [ -n "$AUTH_OVERLAY" ]; then set -- -f "$AUTH_OVERLAY" "$@"; fi
   if [ -n "$DB_OVERLAY" ]; then set -- -f "$DB_OVERLAY" "$@"; fi
   docker compose -p "$COYOTE_COMPOSE_PROJECT" --env-file "$SITE/site.env" --env-file "$R/release.env" \
@@ -126,16 +128,88 @@ dc() (
 )
 ```
 
-For fresh native installation, prepare the descriptor and run these commands before starting the server. Omit the first command for external PostgreSQL. For an existing data set, consult the selected release's upgrade procedure before starting any writers.
+### Prepare and migrate a fresh managed site
+
+If using trusted-header authentication, skip to **Start trusted-header authentication**. Do not commission an existing installation, an evaluation database, or a database with running Coyote writers. For existing data use the release-specific upgrade or recovery procedure instead.
+
+Pull the server image selected by the manifest. In a private interactive terminal, generate the recovery password hash in a dedicated protected directory. The hash command prompts twice; never supply the password via flags, variables or pipes.
 
 ```sh
-dc up -d --wait db
-dc up --force-recreate --no-deps --exit-code-from migrate migrate
+umask 077
+SERVER_IMAGE=$(jq -er '.components.server.image' "$R/manifest.json")
+dc pull server migrate
+mkdir "$SITE/recovery-prep"
+docker run --rm -it --pull=never --network none \
+  --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$SITE/recovery-prep,dst=/prepare" \
+  --entrypoint /app/server "$SERVER_IMAGE" auth-recovery hash --output /prepare/hash
 ```
 
-After confirming the manifest's schema target, pull the matched server image (`dc pull server`) and run `auth_operator initialize` using the [DB-only Compose operator command](https://github.com/coyote-ci/coyote-ci/blob/main/deploy/docs/native-authentication.md#single-host-compose). Do not start the listener unless it succeeds.
+Create `site/secrets/local-auth-recovery.yaml` locally with four fields: `administrator_id` (a new dedicated UUID), `username` (for example `recovery`), `password_hash` (the PHC string from the protected hash file), and `generation: 1`. Keep the descriptor and hash private; remove the temporary hash after recording it in the descriptor. Store the recovery password separately from browser credentials. Create the keyring at `site/secrets/application-keyring.yaml` with an independent random 32-byte key encoded as standard base64, following the mounted keyring format. Never put actual secret values in `site.env`, example files, Terraform, deployment logs or shell arguments.
 
-Then start the deployment privately (trusted-header mode can start directly):
+Render quietly and run only PostgreSQL and the migrator. Omit the `db` command for external PostgreSQL. Confirm the migrator exits zero at target `84`; there must be no server, worker, frontend or MCP running yet.
+
+```sh
+dc config --quiet
+dc up -d --wait db
+dc up --force-recreate --no-deps --exit-code-from migrate migrate
+dc ps -a
+dc logs migrate
+```
+
+### Initialize recovery, commission and arm offline
+
+The operator container uses only the database URL and recovery descriptor, and publishes no ports. For external PostgreSQL with a private CA or custom network, give this invocation the same trust mount and connectivity as the migrator. Confirm this is the intended fresh database before commissioning. The temporary `deployment` mode is for the commissioning command only; it is not the runtime configuration.
+
+```sh
+auth_operator() (
+  mode=$1
+  shift
+  docker run --rm --pull=never --network "${COYOTE_COMPOSE_PROJECT}_default" \
+    --mount "type=bind,src=$SITE/secrets/database_url,dst=/operator/database-url,readonly" \
+    --mount "type=bind,src=$SITE/secrets/local-auth-recovery.yaml,dst=/operator/recovery.yaml,readonly" \
+    -e DATABASE_URL_FILE=/operator/database-url \
+    -e COYOTE_LOCAL_AUTH_RECOVERY_FILE=/operator/recovery.yaml \
+    -e AUTH_MODE=oidc -e COYOTE_APPLICATION_CONFIG_MODE="$mode" \
+    -e COYOTE_APPLICATION_CONFIG_EPOCH=1 \
+    --entrypoint /app/server "$SERVER_IMAGE" "$@"
+)
+auth_operator deployment auth-recovery initialize &&
+  auth_operator deployment installation commission --epoch 1 &&
+  auth_operator application installation arm --epoch 1 --expect commissioned &&
+  auth_operator application installation status
+```
+
+Require a commissioned, armed installation at epoch `1` before continuing. Arming is durable; it is not undone by an environment change. For an uncertain result, inspect status rather than changing the epoch or attempting to arm a different classification.
+
+### Start application mode and complete the wizard
+
+```sh
+dc pull
+dc up -d --wait
+dc ps -a
+curl -fsS https://ci.example.org/api/setup/status | jq -e '.status == "setup_required"'
+```
+
+Replace `https://ci.example.org` with the canonical HTTPS origin. Readiness is not installation completion. Before issuing a code, confirm that a clean browser on that origin reaches the wizard and cannot enter the normal application. In a private interactive terminal with shell tracing and session recording off, run:
+
+```sh
+dc exec server /app/server installation issue-setup-code --epoch 1
+```
+
+Enter the code directly in the browser. The command displays it once; it is single-use and expires after 30 minutes. The resulting setup session lasts at most one hour. If the code was lost or exposed, or access must be revoked, add `--replace` to invalidate the previous code or session. Do not capture stdout or run issuance through a hook, pipeline, Terraform, or a log collector. The recovery password cannot authorize setup.
+
+1. **Welcome:** Redeem the code on the canonical HTTPS origin.
+2. **Storage:** Validate the deployed storage. A server-side probe does not prove worker access.
+3. **Identity provider:** Enter the registration and client credential. Confirm the exact callback, then verify using the intended administrator account.
+4. **Administrator:** Enter the administrator's profile details. The verified external identity, not the email field, determines who can sign in.
+5. **Review:** Complete installation and wait for `ready`. If the result is uncertain, check `/api/setup/status` rather than resubmitting. Sign in normally with the same provider and account; setup itself does not sign you in.
+
+Do not change Compose values, recreate containers, or restart anything to finish the wizard. After normal sign-in, continue to **Clean-install acceptance**.
+
+### Start trusted-header authentication
+
+With `AUTH_OVERLAY="$R/header.yml"` and the authenticating proxy and network prepared, start privately. This is not a managed wizard installation.
 
 ```sh
 dc config --quiet
@@ -147,12 +221,26 @@ dc exec -T server printenv AUTH_MODE
 dc exec -T worker docker version
 ```
 
-Require migration exit zero at the manifest target and only the intended frontend exposure. `printenv AUTH_MODE` checks the **configured container value** (exactly `oidc` or `header`); it does not prove that the running service enforces authentication or that the proxy routes to the right stack. Before opening the site, use a clean client without cookies or a bearer token to verify denial on `/api/me` through the intended HTTPS ingress. Coyote returns `401` on an unauthenticated request that reaches it; a trusted authenticating proxy may deny or redirect before forwarding. Then verify `/api/me` reports the intended signed-in identity, test independent recovery access, and complete [authenticated installation acceptance](https://github.com/coyote-ci/coyote-ci/blob/main/docs/deployment.md#authenticated-checks). A successful `/api/readyz` is not an authentication check.
+Require migration exit zero at the manifest target and only the intended frontend exposure. `printenv AUTH_MODE` should show `header`; it does not prove that the service enforces authentication or that the proxy routes to the right stack. Before opening the site, verify a clean client cannot access `/api/me` through the intended HTTPS ingress. The proxy may deny or redirect before forwarding. Then verify `/api/me` reports the intended signed-in identity and complete the applicable [authenticated installation checks](https://github.com/coyote-ci/coyote-ci/blob/main/docs/deployment.md#authenticated-checks). A successful `/api/readyz` is not an authentication check.
 
-The packaged Docker worker uses the same database and registers itself; there is no separate enrollment token. Check **Workers** for a fresh persisted heartbeat, then run a disposable saved job as an authorized user and verify persisted logs and exact artifact bytes.
+The packaged Docker worker uses the same database and registers itself; there is no separate enrollment token. Check **Workers** for a fresh persisted heartbeat, then run a disposable saved job as an authorized user and verify persisted logs and exact artifact bytes. Independent native recovery applies to native deployments, not the trusted-header configuration.
 
 - **MCP (optional):** Use `dc --profile mcp up -d --wait`. It has no host port. Use controlled private routing and [scoped human PAT authentication](https://github.com/coyote-ci/coyote-ci/blob/main/docs/guides/mcp.md#deploy-and-connect); verify absent/invalid bearer denial and an allowed read, not just readiness.
 - **Push events (optional):** Use the site-owned `site/secrets/push_event` value in `X-Coyote-Secret` over HTTPS. Store it separately from the session key. Rotate by replacing the file, recreating the server and updating trusted senders; do not put it in `site.env`. [GitHub App webhooks](https://github.com/coyote-ci/coyote-ci/blob/main/docs/guides/github-app-integration.md) use a separate signing secret.
+
+## Clean-install acceptance
+
+Use a unique Compose project and empty site directory on a disposable Docker host/VM. Use the bundled database, filesystem storage, a private HTTPS endpoint with browser-trusted TLS, and a disposable provider registration/account. Do not use disabled auth to make a managed acceptance check pass. Record the manifest version and migration exit status. Run this before redeeming the code and again after completion; the output must not change:
+
+```sh
+docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' $(dc ps -q server frontend worker)
+```
+
+Confirm `/api/setup/status` is `ready` and `dc exec -T server /app/server installation status` reports completion. A clean browser must not have administrator access; the verified administrator must be able to sign in normally. Check that the proxy and deployment logs do not capture setup bodies, cookies or callback queries. Confirm a fresh persisted worker heartbeat and `dc exec -T worker docker version`.
+
+Run the local Git bundle creation and copy block under **Run a proof build** using the managed project's `dc` function. In the signed-in browser, follow [Your first Coyote build](https://github.com/coyote-ci/coyote-ci/blob/main/docs/getting-started.md#save-a-job): use **Manual URL** with `file://$ORIGIN` (substitute the actual path), ref `main`, and the documented inline pipeline. The build must succeed, its persisted `verify` step log must contain `coyote-compose-ok`, and downloaded `proof.txt` must match `printf 'coyote-compose-ok\n'` byte for byte. Record the build and artifact IDs. To prove persistence, separately recreate the same stack without deleting volumes, sign in, and reopen that same log and download the same artifact. Do not count this deliberate restart as a wizard step.
+
+Report migration, initialization, arming, wizard and sign-in failures separately from worker execution, missing persisted logs and artifact failures. Record the last successful phase and the build ID when available; correlate only redacted diagnostics. See <https://github.com/coyote-ci/coyote-ci/issues/734> for execution diagnostics and step logging. Issue <https://github.com/coyote-ci/coyote-ci/issues/743> is specific to Kubernetes workload eviction and is not an explanation for a Compose failure. No live managed Compose acceptance is implied by the offline installer replay.
 
 ## Storage and trust
 
