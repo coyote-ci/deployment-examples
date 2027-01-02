@@ -9,6 +9,7 @@ work_dir="$(mktemp -d /tmp/coyote-helm-smoke.XXXXXX)"
 cluster="coyote-helm-$(date +%s)-$$"
 namespace=portable-control
 created=false
+registry=""
 export KUBECONFIG="$work_dir/kubeconfig"
 
 fixture_diagnostics() {
@@ -51,6 +52,9 @@ cleanup() {
       kind delete cluster --name "$cluster"
     fi
   fi
+  if [[ -n "$registry" && "${KIND_HELM_KEEP_CLUSTER:-false}" != true ]]; then
+    docker rm -f "$registry" >/dev/null || true
+  fi
   echo "Smoke evidence: $work_dir (contains disposable test credentials; delete when finished)"
 }
 trap cleanup EXIT
@@ -60,6 +64,14 @@ done
 kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --wait 120s
 created=true
 architecture="$(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}')"
+if [[ "${KIND_HELM_EVIDENCE:-false}" == true ]]; then
+  registry="$cluster-registry"
+  docker run -d --name "$registry" --network kind registry:2 >/dev/null
+  docker exec -i "$cluster-control-plane" sh -ec 'mkdir -p "$1"; cat >"$1/hosts.toml"' smoke \
+    "/etc/containerd/certs.d/$registry:5000" <<EOF
+server = "http://$registry:5000"
+EOF
+fi
 
 load_image() {
   local name="$1" context="$2" target="$3"
@@ -73,6 +85,12 @@ load_image() {
   local digest
   digest="$(tar -xOf "$archive" index.json | jq -er '.manifests[0].digest')" || return 1
   docker exec "$cluster-control-plane" ctr --namespace k8s.io images tag "$image:smoke" "$image@$digest" >&2 || return 1
+  if [[ -n "$registry" && "$target" == source-runtime ]]; then
+    local registry_image="$registry:5000/coyote-$name@$digest"
+    docker exec "$cluster-control-plane" ctr --namespace k8s.io images tag "$image@$digest" "$registry_image" >&2 || return 1
+    docker exec "$cluster-control-plane" ctr --namespace k8s.io images push --plain-http "$registry_image" >&2 || return 1
+    image="${registry_image%@*}"
+  fi
   printf '%s@%s' "$image" "$digest"
 }
 migrate_image="$(load_image migrate "$repo_root/backend" migrate-runtime)"
@@ -112,7 +130,7 @@ cat >>"$work_dir/Dockerfile.smoke" <<'EOF'
 FROM migrate-runtime AS smoke-migrate
 COPY --from=fixture pending.sql /migrations/
 EOF
-server_image="$(load_image server "$repo_root/backend" source-runtime)"
+server_image="$(load_image server "${EVIDENCE_PREVIOUS_PRODUCT_ROOT:-$repo_root}/backend" source-runtime --build-arg COYOTE_APPLICATION_VERSION=1.0.0)"
 kubectl -n "$namespace" apply -f - <<'EOF'
 apiVersion: v1
 kind: Pod
@@ -148,7 +166,7 @@ INSERT INTO principals (id,kind,global_role,status,created_at,updated_at) VALUES
 INSERT INTO users (id,email,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000010','smoke@example.invalid',now(),now());
 INSERT INTO project_memberships (project_id,principal_id,role,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010','viewer',now(),now());
 INSERT INTO api_tokens (id,user_id,name,token_hash,token_prefix,scopes,expires_at,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000010','smoke','$token_hash','coyote_pat_','["artifact:read"]',now()+interval '1 hour',now(),now());
-INSERT INTO builds (id,project_id,status,build_number,created_at) VALUES ('00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000001','success',1,now());
+INSERT INTO builds (id,project_id,status,build_number,created_at) VALUES ('00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000001','success',nextval('builds_build_number_seq'),now());
 INSERT INTO artifact_packages (id,project_id,scope_build_id,logical_path) VALUES ('00000000-0000-0000-0000-000000000013','00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000012','smoke.txt');
 INSERT INTO build_artifacts (id,build_id,package_id,logical_path,storage_key,storage_provider,size_bytes,checksum_sha256) VALUES ('00000000-0000-0000-0000-000000000014','00000000-0000-0000-0000-000000000012','00000000-0000-0000-0000-000000000013','smoke.txt','smoke/smoke.txt','filesystem',$(wc -c <"$work_dir/expected"),'$checksum');
 COMMIT;
@@ -188,6 +206,32 @@ kubectl -n "$namespace" get deployments -o json | jq -e '.items | length == 2 an
 [[ "$(kubectl -n portable-execution get deployment coyote-kubernetes-worker -o jsonpath='{.spec.replicas}')" == 0 ]]
 kubectl -n "$namespace" get configmap coyote-control-plane -o json | jq -e '.metadata.annotations["coyote-ci/release-version"] == "1.0.0"' >/dev/null
 [[ "$(kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -Atc 'SELECT max(version_id) FROM goose_db_version WHERE is_applied')" == "$schema_target" ]]
+
+kubectl -n "$namespace" create -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: initialize-local-recovery}
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  containers:
+    - name: initialize
+      image: $server_image
+      imagePullPolicy: IfNotPresent
+      command: [/app/server, auth-recovery, initialize]
+      env:
+        - {name: DATABASE_URL_FILE, value: /operator/database/url}
+        - {name: COYOTE_LOCAL_AUTH_RECOVERY_FILE, value: /operator/recovery/recovery.yaml}
+      volumeMounts:
+        - {name: database, mountPath: /operator/database, readOnly: true}
+        - {name: recovery, mountPath: /operator/recovery, readOnly: true}
+  volumes:
+    - name: database
+      secret: {secretName: coyote-database}
+    - name: recovery
+      secret: {secretName: coyote-local-recovery}
+EOF
+wait_for_fixture initialize-local-recovery 120s
 
 kubectl -n "$namespace" create -f - <<EOF
 apiVersion: v1
@@ -336,7 +380,7 @@ machine_download=/api/builds/00000000-0000-0000-0000-000000000012/artifacts/0000
 machine_probe() {
   local probe="$1" path="$2" status="$3"
   kubectl -n "$namespace" run "$probe" --image=curlimages/curl:8.12.1 --restart=Never --command -- sh -ec \
-    'actual=$(curl --silent --show-error --output /tmp/response --write-out "%{http_code}" --header "Authorization: Bearer $1" "http://coyote-server:8080$2"); if test "$actual" != "$3"; then echo "expected HTTP $3, got $actual" >&2; exit 1; fi; if test "$3" = 200; then cat /tmp/response; fi' smoke "$machine_token" "$path" "$status"
+    'actual=$(curl --silent --show-error --retry 6 --retry-connrefused --retry-delay 1 --retry-max-time 8 --output /tmp/response --write-out "%{http_code}" --header "Authorization: Bearer $1" "http://coyote-server:8080$2"); if test "$actual" != "$3"; then echo "expected HTTP $3, got $actual" >&2; exit 1; fi; if test "$3" = 200; then cat /tmp/response; fi' smoke "$machine_token" "$path" "$status"
   wait_for_fixture "$probe" 120s
 }
 kubectl -n "$namespace" exec deployment/coyote-server -c server -- sh -ec \
@@ -356,6 +400,107 @@ kubectl -n "$namespace" logs machine-enabled >"$work_dir/machine-download"
 machine_probe machine-denied-operation /api/info 401
 echo "Machine credential default denial, Helm override rollout, artifact checksum and operation denial passed"
 download_with_human_pat after
+
+evidence_sql() {
+  kubectl -n "$namespace" exec postgres -- psql -U coyote -d coyote -v ON_ERROR_STOP=1 -Atc "$1"
+}
+
+evidence_wait_for() {
+  local expected="$1" query="$2" expires=$((SECONDS + 180)) actual
+  while (( SECONDS < expires )); do
+    actual="$(evidence_sql "$query")"
+    if [[ "$actual" == "$expected" ]]; then return 0; fi
+    sleep 2
+  done
+  printf 'Timed out: expected %s, got %s for %s\n' "$expected" "$actual" "$query" >&2
+  return 1
+}
+
+submit_evidence_build() {
+  local name="$1" command="$2" yaml
+  yaml="$(cat <<YAML
+version: 1
+pipeline:
+  name: $name
+  image: alpine:3.21
+steps:
+  - name: command
+    run: |
+      $command
+    artifacts: [{name: proof, path: proof.txt}]
+YAML
+)"
+  jq -n --arg yaml "$yaml" '{project_id:"00000000-0000-0000-0000-000000000001",pipeline_yaml:$yaml}' |
+    kubectl -n "$namespace" exec -i evidence-api -- curl -fsS \
+      -H 'Content-Type: application/json' --data-binary @- http://coyote-server:8080/api/builds/pipeline |
+    jq -er '.data.id'
+}
+
+wait_for_evidence_receiver() {
+  local receiver="$1" expires=$((SECONDS + 60))
+  while (( SECONDS < expires )); do
+    if kubectl -n "$namespace" get endpointslice -l kubernetes.io/service-name=coyote-execution-evidence -o json |
+      jq -e --arg name "$receiver" '[.items[].endpoints[] | select(.conditions.ready == true) | .targetRef.name] == [$name]' >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  printf 'Timed out waiting for the private evidence Service to route to %s\n' "$receiver" >&2
+  return 1
+}
+
+if [[ "${KIND_HELM_EVIDENCE:-false}" == true ]]; then
+  next_server_image="$(load_image evidence-next "$repo_root/backend" source-runtime --build-arg COYOTE_APPLICATION_VERSION=1.2.0)"
+  [[ "$server_image" != "$next_server_image" ]]
+  kubectl -n "$namespace" run evidence-api --image=curlimages/curl:8.12.1 --restart=Never \
+    --overrides='{"spec":{"automountServiceAccountToken":false}}' --command -- sleep 3600
+  kubectl -n "$namespace" wait --for=condition=Ready pod/evidence-api --timeout=120s
+  ca_before="$(kubectl -n portable-execution get configmap coyote-execution-evidence-ca -o jsonpath='{.data.ca\.crt}')"
+  evidence_args=("${control_args[@]}" --set-string auth.mode=disabled,auth.localRecoverySecret.name=,auth.localRecoverySecret.key= --set worker.maxInFlightJobs=2)
+  helm upgrade "${evidence_args[@]}" --set worker.evidenceAdmission=true --wait --timeout 5m
+  kubectl -n "$namespace" exec evidence-api -- curl -fsS --retry 6 --retry-connrefused --retry-delay 1 http://coyote-server:8080/api/readyz >/dev/null
+  old_build="$(submit_evidence_build evidence-old 'printf x >> proof.txt; until test -f .smoke-release; do sleep 1; done')"
+  old_attempt="FROM execution_attempt_evidence e JOIN build_jobs j ON j.id=e.execution_job_id WHERE j.build_id='$old_build'"
+  evidence_wait_for "$server_image" "SELECT kubernetes_trust->>'worker_image' $old_attempt AND runtime_instance_id IS NOT NULL"
+  old_claim="$(evidence_sql "SELECT claim_token $old_attempt")"
+  old_pod="$(kubectl -n portable-execution get pod -l "coyote-ci.io/build-id=$old_build" -o jsonpath='{.items[0].metadata.name}')"
+  old_pod_uid="$(kubectl -n portable-execution get pod "$old_pod" -o jsonpath='{.metadata.uid}')"
+
+  kubectl -n "$namespace" get deployment coyote-server -o json | jq '{apiVersion:"v1",kind:"Pod",
+    metadata:{name:"evidence-old-server",labels:(.spec.template.metadata.labels + {"coyote-ci.io/evidence-smoke":"old"})},
+    spec:.spec.template.spec}' | kubectl -n "$namespace" create -f -
+  kubectl -n "$namespace" wait --for=condition=Ready pod/evidence-old-server --timeout=180s
+  next_args=("${evidence_args[@]}" --set-string "images.server=$next_server_image,images.worker=$next_server_image,release.version=1.2.0")
+  helm upgrade "${next_args[@]}" --set worker.evidenceAdmission=true --wait --timeout 5m
+  [[ "$(kubectl -n portable-execution get configmap coyote-execution-evidence-ca -o jsonpath='{.data.ca\.crt}')" == "$ca_before" ]]
+  evidence_wait_for t "SELECT claim_token <> '$old_claim' $old_attempt"
+
+  kubectl -n "$namespace" patch service coyote-execution-evidence --type=merge \
+    -p '{"spec":{"selector":{"coyote-ci.io/evidence-smoke":"old"}}}'
+  wait_for_evidence_receiver evidence-old-server
+  new_build="$(submit_evidence_build evidence-new 'printf x >> proof.txt; until test -f .smoke-release; do sleep 1; done')"
+  new_attempt="FROM execution_attempt_evidence e JOIN build_jobs j ON j.id=e.execution_job_id WHERE j.build_id='$new_build'"
+  evidence_wait_for "$next_server_image" "SELECT kubernetes_trust->>'worker_image' $new_attempt AND runtime_instance_id IS NOT NULL"
+  new_pod="$(kubectl -n portable-execution get pod -l "coyote-ci.io/build-id=$new_build" -o jsonpath='{.items[0].metadata.name}')"
+  kubectl -n portable-execution exec "$new_pod" -c build -- touch /workspace/.smoke-release
+  evidence_wait_for success "SELECT status FROM builds WHERE id='$new_build'"
+  next_server_pod="$(kubectl -n "$namespace" get pod -l 'app.kubernetes.io/name=coyote-server,!coyote-ci.io/evidence-smoke' -o jsonpath='{.items[0].metadata.name}')"
+  kubectl -n "$namespace" patch service coyote-execution-evidence --type=merge \
+    -p '{"spec":{"selector":{"coyote-ci.io/evidence-smoke":null}}}'
+  kubectl -n "$namespace" delete pod evidence-old-server --wait=true
+  wait_for_evidence_receiver "$next_server_pod"
+  helm upgrade "${next_args[@]}" --set worker.evidenceAdmission=false --wait --timeout 5m
+  [[ "$(kubectl -n portable-execution get pod "$old_pod" -o jsonpath='{.metadata.uid}')" == "$old_pod_uid" ]]
+  kubectl -n portable-execution exec "$old_pod" -c build -- touch /workspace/.smoke-release
+  evidence_wait_for success "SELECT status FROM builds WHERE id='$old_build'"
+  evidence_wait_for 2 "SELECT count(*) FROM build_artifacts WHERE build_id IN ('$old_build','$new_build') AND logical_path='proof.txt' AND size_bytes=1"
+  evidence_wait_for 2 "SELECT count(*) FROM workspace_revisions WHERE build_id IN ('$old_build','$new_build') AND status='published'"
+  legacy_build="$(submit_evidence_build evidence-rollback 'printf x > proof.txt')"
+  evidence_wait_for success "SELECT status FROM builds WHERE id='$legacy_build'"
+  evidence_wait_for 0 "SELECT count(*) FROM execution_attempt_evidence e JOIN build_jobs j ON j.id=e.execution_job_id WHERE j.build_id='$legacy_build'"
+  echo 'Evidence rolling overlap passed: both digests, lease rotation, publication, and admission rollback'
+  control_args=("${control_args[@]}" --set-string "images.server=$next_server_image,images.worker=$next_server_image,release.version=1.2.0")
+fi
 
 helm upgrade "${control_args[@]}" --set worker.enabled=false --wait --timeout 3m
 [[ "$(kubectl -n portable-execution get deployment coyote-kubernetes-worker --ignore-not-found -o name)" == "" ]]
