@@ -17,3 +17,19 @@ helm template coyote-ci "$PACKAGE" -n coyote-ci \
 Use the same values order for `helm upgrade --install`. Start with the [private install sequence](../README.md#private-install-and-acceptance). In addition to its zero-replica settings, use `--set server.replicasManagedExternally=false,frontend.replicasManagedExternally=false,worker.replicasManagedExternally=false,gateway.enabled=false` for initial migration and recovery setup. Restore only the intended replicas after those checks succeed, coordinating any external replica manager and leaving Gateway exposure off until private acceptance passes. Choose a unique TokenReview binding name when multiple installs share a cluster. After adding or moving a worker, verify the existing controller and its namespace are still owned by the intended release and no second controller claims its work.
 
 Both forms rendered offline against the verified OCI chart for 0.0.91. GKE scheduling, CSI mounts, IAM and Cloud SQL connectivity, Gateway routing, Cloud Build, authenticated execution and cutover were not exercised in slice 5B. The [external workspace verifier](../external-workspace-verifier.md) is for an external Compose server, not the unified chart's in-cluster verifier.
+
+## Disposable Execution Evidence Acceptance
+
+Use an isolated Autopilot installation and exact published chart and image digests. Install dormant, verify all servers and eligible workers are compatible, and enable new admission only in this disposable release. Run the [Kind overlap case](../../kind/README.md#execution-evidence-overlap) first as a local prerequisite. Record the build and attempt IDs, admitted Job and Pod UIDs, helper image digest, claim changes, command outcome, and publication/finalization results for each case.
+
+| Case | Acceptance criterion |
+| --- | --- |
+| Ordinary root and non-root commands | Admitted Pods preserve the intended user, resource profile, private PID namespace, supervision and termination behavior. No helper credentials reach the command. Both success and nonzero results finalize correctly. |
+| Timeout and healthy untimed command | A real timeout differs from a literal timeout-like exit. A healthy untimed command remains active past reconciliation intervals. |
+| Delete after durable success; lose workload before completion | Required durable receipts allow finalization after loss without a rerun. Loss before a known command result never yields success. |
+| Controller restart and lease rotation | The same bound runtime can report and publish after rotation. Old claim authority cannot publish or finalize. |
+| Ambiguous Job create | Reuse the deterministic product fault-injection check for a lost create response. The cluster shows at most one command launch; cleanup never deletes an unverified replacement UID. |
+| Cancellation and termination | Cancellation remains authoritative. Graceful TERM allows reporting of a released command and does not release a pending handoff. |
+| Workspace, artifact, and cache outcomes | Required publication failures cannot become false success. Successful fan-out/fan-in, artifact deduplication, and advisory cache-save failure preserve existing behavior. |
+| Trust and compatibility | Verify TLS and role audiences, namespace-scoped verifier RBAC, effective Autopilot resource/security settings, and denial of unexpected Pod changes. Exercise SCM revocation and concurrent builds. |
+| Admission rollback and legacy | New attempts use legacy execution while existing evidence attempts report, reclaim, and finalize. Incompatible workers cannot obtain their claims. Image builds remain unchanged. |
